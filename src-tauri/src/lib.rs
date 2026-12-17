@@ -545,16 +545,23 @@ struct CleanProgress {
 }
 
 /// Cleans the items with these ids from the last analysis. Ids it does not know, and guide-only
-/// items, are ignored.
+/// items, are ignored. `picks` has the places ticked in each pickable item, by id.
 #[tauri::command]
-async fn run_cleanup(app: AppHandle, ids: Vec<String>) -> Result<Vec<CleanResult>, String> {
+async fn run_cleanup(
+    app: AppHandle,
+    ids: Vec<String>,
+    picks: HashMap<String, Vec<String>>,
+) -> Result<Vec<CleanResult>, String> {
     let jobs: Vec<(String, String, Vec<rules::Target>)> = {
         let state = app.state::<AppState>();
         let plans = state.plans.lock().unwrap();
         ids.iter()
             .filter_map(|id| plans.get(id))
-            .filter(|p| !p.item.guide_only)
-            .map(|p| (p.item.id.clone(), p.item.title.clone(), p.targets.clone()))
+            .map(|p| {
+                let targets = p.chosen(picks.get(&p.item.id));
+                (p.item.id.clone(), p.item.title.clone(), targets)
+            })
+            .filter(|(_, _, targets)| !targets.is_empty())
             .collect()
     };
     let emitter = app.clone();

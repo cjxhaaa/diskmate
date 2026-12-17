@@ -199,6 +199,10 @@ export function Scanning({ note }: { note?: string }) {
   // A cancelled scan stopped early: its file count would make this one look further along.
   const frac = scanFraction(p, prev && !prev.cancelled ? prev.files : undefined, drive ? drive.total - drive.free : 0);
   const elapsed = Date.now() - scanning.startedAt;
+  // A fast scan with nothing read yet: waiting for the user's yes, or, once it says what it is
+  // doing, for the disk.
+  const waiting = scanning.fast && !p?.files;
+  const allowed = !!p?.current;
   // Too early, the pace is mostly the first big files: wait before guessing.
   // At the 99% cap the yardstick has run out (more files than last time): no honest guess left.
   const left = frac && elapsed > 15_000 && frac > 0.03 && frac < 0.99 ? (elapsed * (1 - frac)) / frac : null;
@@ -212,8 +216,10 @@ export function Scanning({ note }: { note?: string }) {
           {scanning.fast ? "正在快速扫描" : "正在扫描"} {scanning.root}
         </div>
         <div className="muted num" style={{ margin: "2px 0 6px" }}>
-          {scanning.fast && !p?.files
-            ? "等待管理员授权…（请在弹出的窗口里点「是」）"
+          {waiting
+            ? allowed
+              ? "已授权，等待第一批数据…"
+              : "等待管理员授权…（请在弹出的窗口里点「是」）"
             : `已扫描 ${formatCount(p?.files ?? 0)} 个文件 · ${formatBytes(p?.bytes ?? 0)}${scanning.fast ? "" : ` · ${formatCount(p?.dirs ?? 0)} 个文件夹`}`}
         </div>
         <div className="muted num" style={{ fontSize: 12.5, marginBottom: 6 }}>
@@ -226,7 +232,7 @@ export function Scanning({ note }: { note?: string }) {
             <span style={{ width: `${frac * 100}%`, background: "var(--grad)" }} />
           </div>
         )}
-        <div className="scan-path">{p?.current || "准备中…"}</div>
+        <div className="scan-path">{p?.current || (waiting ? "授权后开始读取主文件表" : "准备中…")}</div>
         {note && <div className="scan-note">{note}</div>}
       </div>
       <button className="btn" onClick={cancelScan}>

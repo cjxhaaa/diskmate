@@ -458,6 +458,16 @@ pub fn background_thread() {
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
 }
 
+/// Lowers only the calling thread's CPU priority; its disk reads keep their normal place in line.
+/// For short work the user is waiting on: in background mode, a busy disk can leave it waiting
+/// for minutes.
+pub fn yielding_thread() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+}
+
 /// Worker threads for scans and measuring. Walking directories stops getting faster at about
 /// four threads (NTFS serializes much of it); beyond that the extra threads only burn CPU —
 /// measured on a 20-thread i5: a full C: scan took 97–136 CPU-seconds on 20 threads and

@@ -3,7 +3,7 @@
 //! Every path is checked against [`allowed`] first, however it got here: a bug elsewhere must not
 //! be able to turn into deleting a home folder or a drive.
 
-use crate::rules::{worktree_is_clean, Target};
+use crate::rules::{commits_are_kept, worktree_git_dir, worktree_is_clean, Target};
 use crate::util::{
     self, display, home, is_link, local_appdata, long_path, on_disk_len, program_data,
     roaming_appdata, system_root,
@@ -153,11 +153,20 @@ fn refuse(path: &Path) -> Outcome {
 }
 
 fn remove_worktree(repo: &Path, path: &Path) -> Outcome {
+    let skip = |why: &str| Outcome {
+        error: Some(format!("{} {why}，已跳过", display(path))),
+        ..Default::default()
+    };
+    // A repository itself has a `.git` folder where a worktree has a file. However it got here,
+    // it is never deleted.
+    let Some(record) = worktree_git_dir(path) else {
+        return skip("是仓库本身，不是 worktree");
+    };
     if !worktree_is_clean(path) {
-        return Outcome {
-            error: Some(format!("{} 有未提交的改动，已跳过", display(path))),
-            ..Default::default()
-        };
+        return skip("有未提交的改动");
+    }
+    if !commits_are_kept(path) {
+        return skip("有不在任何分支上的提交");
     }
     let before = util::measure(path, None);
     // core.longpaths: without it git gives up on deep build output with "Filename too long", after
@@ -175,6 +184,10 @@ fn remove_worktree(repo: &Path, path: &Path) -> Outcome {
         .arg(path)
         .status();
     let mut out = Outcome::default();
+    if path.exists() && record.exists() {
+        // Git still has it on its books: it refused (locked, say), so it stays.
+        return skip("git 不允许删除");
+    }
     if path.exists() {
         // Whatever git left behind is build output of a worktree that was clean a moment ago.
         out.merge(remove_tree(path, None, true));
@@ -392,6 +405,63 @@ pub fn recycle_helper(list: &Path) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run(program: &str, args: &[&str]) {
+        let out = util::command(program).args(args).output().unwrap();
+        assert!(out.status.success(), "{program} {args:?}: {out:?}");
+    }
+
+    /// A repository reached through a link, as after DiskMate moved it to another drive, with one
+    /// worktree of each kind.
+    #[test]
+    fn only_spare_worktrees_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let base = PathBuf::from(display(&base));
+        let (real, link) = (base.join("moved"), base.join("repo"));
+        std::fs::create_dir(&real).unwrap();
+        let (real_s, link_s) = (display(&real), display(&link));
+        run("cmd", &["/c", "mklink", "/J", &link_s, &real_s]);
+        let git = |at: &str, args: &[&str]| {
+            let who = ["-C", at, "-c", "user.name=t", "-c", "user.email=t@t"];
+            run("git", &[&who, args].concat());
+        };
+        git(&real_s, &["init", "-q"]);
+        git(&real_s, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let wt = |name: &str| display(&base.join(name));
+        git(
+            &real_s,
+            &["worktree", "add", "-q", "-b", "spare", &wt("spare")],
+        );
+        git(
+            &real_s,
+            &["worktree", "add", "-q", "-b", "held", &wt("held")],
+        );
+        git(&real_s, &["worktree", "lock", &wt("held")]);
+        git(
+            &real_s,
+            &["worktree", "add", "-q", "--detach", &wt("loose")],
+        );
+        git(
+            &wt("loose"),
+            &["commit", "-q", "--allow-empty", "-m", "only here"],
+        );
+
+        let found = crate::rules::removable_worktrees(&link);
+        let names: Vec<_> = found.iter().filter_map(|p| p.file_name()).collect();
+        assert_eq!(names, ["spare"], "{found:?}");
+
+        // Even when asked for outright, however the repository is spelled.
+        for keep in [&real, &link, &base.join("held"), &base.join("loose")] {
+            let out = remove_worktree(&link, keep);
+            assert!(out.error.is_some() && out.freed == 0, "{keep:?}: {out:?}");
+            assert!(keep.join(".git").exists(), "{keep:?} is gone");
+        }
+        let out = remove_worktree(&link, &base.join("spare"));
+        assert!(out.error.is_none(), "{out:?}");
+        assert!(!base.join("spare").exists());
+        std::fs::remove_dir(&link).unwrap();
+    }
 
     #[test]
     fn never_the_roots_themselves() {

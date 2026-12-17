@@ -8,27 +8,54 @@ import { useStore } from "../store";
 
 type Phase = { kind: "list" } | { kind: "confirm" } | { kind: "cleaning"; done: number; total: number; current: string } | { kind: "result"; results: CleanResult[]; freeBefore: number; freeAfter: number };
 
+/** What is ticked: an item's id, with the paths ticked in it when it is pickable. */
+type Ticks = Map<string, Set<string>>;
+
+const allPaths = (item: CleanItem) => new Set(item.pickable ? item.details.map((d) => d.path) : []);
+
+/** The ticked part of a pickable item, or the item itself. */
+const pickedPart = (item: CleanItem, picked: Set<string>): CleanItem => {
+  if (!item.pickable) return item;
+  const details = item.details.filter((d) => picked.has(d.path));
+  return { ...item, details, size: details.reduce((s, d) => s + d.size, 0) };
+};
+
 function ItemRow({
   item,
-  selected,
+  picked,
   expanded,
   onToggle,
+  onPick,
   onExpand,
 }: {
   item: CleanItem;
-  selected: boolean;
+  /** Not ticked at all when undefined. */
+  picked: Set<string> | undefined;
   expanded: boolean;
   onToggle: () => void;
+  onPick: (path: string) => void;
   onExpand: () => void;
 }) {
   const risk = RISKS[item.risk];
+  const selected = !!picked;
+  const some = item.pickable && selected && picked.size < item.details.length;
   return (
     <div className={`item ${selected ? "selected" : ""}`}>
-      <div className="item-main" onClick={item.guideOnly ? onExpand : onToggle}>
+      <div className="item-main" onClick={item.guideOnly || item.pickable ? onExpand : onToggle}>
         {item.guideOnly ? (
           <Info size={20} color="var(--text-3)" />
         ) : (
-          <input type="checkbox" className="check" checked={selected} onChange={onToggle} onClick={(e) => e.stopPropagation()} />
+          <input
+            type="checkbox"
+            className="check"
+            title={item.pickable ? (selected && !some ? "全部取消" : "全部选中") : undefined}
+            checked={selected && !some}
+            ref={(el) => {
+              if (el) el.indeterminate = some;
+            }}
+            onChange={onToggle}
+            onClick={(e) => e.stopPropagation()}
+          />
         )}
         <div style={{ minWidth: 0 }}>
           <div className="item-title">
@@ -37,6 +64,13 @@ function ItemRow({
             {item.needsAdmin && <span className="badge neutral">需要管理员</span>}
           </div>
           <div className="item-desc">{item.desc}</div>
+          {item.pickable && (
+            <div className="item-picks num">
+              {selected
+                ? `已选 ${picked.size} / ${item.details.length} 个，${formatBytes(pickedPart(item, picked).size)}`
+                : `共 ${item.details.length} 个，${expanded ? "勾选要删除的" : "点开逐个选择"}`}
+            </div>
+          )}
           {item.note && (
             <div className="item-note">
               <TriangleAlert size={14} style={{ flex: "none", marginTop: 2 }} />
@@ -60,14 +94,35 @@ function ItemRow({
         <div className="item-details">
           {item.details.length === 0 && <div className="faint" style={{ fontSize: 13 }}>没有可以展示的位置</div>}
           {item.details.map((d) => (
-            <div key={d.path + d.label} className="detail-row">
+            <div
+              key={d.path + d.label}
+              className={`detail-row ${item.pickable ? "pick" : ""}`}
+              onClick={item.pickable ? () => onPick(d.path) : undefined}
+            >
+              {item.pickable && (
+                <input
+                  type="checkbox"
+                  className="check"
+                  aria-label={d.label}
+                  checked={!!picked?.has(d.path)}
+                  onChange={() => onPick(d.path)}
+                  onClick={(e) => e.stopPropagation()}
+                />
+              )}
               <div style={{ minWidth: 0 }}>
                 <div>{d.label}</div>
                 <div className="detail-path">{d.path}</div>
               </div>
               <span className="num faint">{formatBytes(d.size)}</span>
               {d.path.includes("\\") ? (
-                <button className="icon-btn" title="在资源管理器中打开" onClick={() => void api.revealPath(d.path)}>
+                <button
+                  className="icon-btn"
+                  title="在资源管理器中打开"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void api.revealPath(d.path);
+                  }}
+                >
                   <FolderOpen size={16} />
                 </button>
               ) : (
@@ -127,6 +182,7 @@ function ConfirmDialog({ items, onCancel, onConfirm }: { items: CleanItem[]; onC
             <div key={i.id} className="dialog-list-row">
               <span style={{ display: "flex", gap: 8, alignItems: "center" }}>
                 {i.title}
+                {i.pickable && <span className="faint num">{i.details.length} 个</span>}
                 <span className={`badge ${RISKS[i.risk].tone}`}>{RISKS[i.risk].label}</span>
               </span>
               <span className="num muted">{formatBytes(i.size)}</span>
@@ -228,7 +284,7 @@ function Result({ phase, onDone }: { phase: Extract<Phase, { kind: "result" }>; 
 
 export function Cleanup() {
   const { analysis, analyze, cleanup, drives, root, toast } = useStore();
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [ticks, setTicks] = useState<Ticks>(new Map());
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [phase, setPhase] = useState<Phase>({ kind: "list" });
 
@@ -239,7 +295,7 @@ export function Cleanup() {
   // A fresh analysis resets the ticks to each item's default.
   const analyzedAt = analysis.status === "done" ? analysis.at : 0;
   useEffect(() => {
-    if (analysis.status === "done") setSelected(new Set(analysis.items.filter((i) => i.selected && !i.guideOnly).map((i) => i.id)));
+    if (analysis.status === "done") setTicks(new Map(analysis.items.filter((i) => i.selected && !i.guideOnly).map((i) => [i.id, allPaths(i)])));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [analyzedAt]);
 
@@ -252,14 +308,34 @@ export function Cleanup() {
   }, [analysis]);
 
   const items = analysis.status === "done" ? analysis.items : [];
-  const chosen = useMemo(() => items.filter((i) => selected.has(i.id)), [items, selected]);
+  // As ticked: of a pickable item, only the places picked in it.
+  const chosen = useMemo(
+    () =>
+      items.flatMap((i) => {
+        const picked = ticks.get(i.id);
+        return picked ? [pickedPart(i, picked)] : [];
+      }),
+    [items, ticks],
+  );
   const chosenBytes = chosen.reduce((s, i) => s + i.size, 0);
 
-  const toggle = (id: string) =>
-    setSelected((s) => {
-      const n = new Set(s);
-      if (n.has(id)) n.delete(id);
-      else n.add(id);
+  /** The whole item; from partly ticked, to all of it. */
+  const toggle = (item: CleanItem) =>
+    setTicks((t) => {
+      const n = new Map(t);
+      const picked = n.get(item.id);
+      if (picked && (!item.pickable || picked.size === item.details.length)) n.delete(item.id);
+      else n.set(item.id, allPaths(item));
+      return n;
+    });
+  const pick = (id: string, path: string) =>
+    setTicks((t) => {
+      const n = new Map(t);
+      const picked = new Set(n.get(id));
+      if (picked.has(path)) picked.delete(path);
+      else picked.add(path);
+      if (picked.size) n.set(id, picked);
+      else n.delete(id);
       return n;
     });
   const toggleExpand = (id: string) =>
@@ -275,7 +351,8 @@ export function Cleanup() {
     const ids = chosen.map((i) => i.id);
     setPhase({ kind: "cleaning", done: 0, total: ids.length, current: chosen[0]?.title ?? "" });
     try {
-      const results = await cleanup(ids);
+      const picks = Object.fromEntries(chosen.filter((i) => i.pickable).map((i) => [i.id, i.details.map((d) => d.path)]));
+      const results = await cleanup(ids, picks);
       const list = await api.listDrives();
       const freeAfter = list.find((d) => d.root === root)?.free ?? freeBefore;
       setPhase({ kind: "result", results, freeBefore, freeAfter });
@@ -340,9 +417,10 @@ export function Cleanup() {
                     <ItemRow
                       key={item.id}
                       item={item}
-                      selected={selected.has(item.id)}
+                      picked={ticks.get(item.id)}
                       expanded={expanded.has(item.id)}
-                      onToggle={() => toggle(item.id)}
+                      onToggle={() => toggle(item)}
+                      onPick={(path) => pick(item.id, path)}
                       onExpand={() => toggleExpand(item.id)}
                     />
                   ))}
@@ -358,7 +436,7 @@ export function Cleanup() {
               </div>
               <button
                 className="btn btn-ghost"
-                onClick={() => setSelected(new Set(items.filter((i) => i.risk === "safe" && !i.guideOnly).map((i) => i.id)))}
+                onClick={() => setTicks(new Map(items.filter((i) => i.risk === "safe" && !i.guideOnly).map((i) => [i.id, allPaths(i)])))}
               >
                 只选安全项
               </button>
