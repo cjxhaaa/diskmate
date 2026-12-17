@@ -44,6 +44,12 @@ const DATA_SPARSE: u16 = 0x8000;
 /// $FILE_NAME namespace of a short 8.3 alias, which is not a name of its own.
 const NS_DOS: u8 = 2;
 
+/// What a scan says it is doing until the first piece of the table is in.
+const READING: &str = "正在读取主文件表…";
+/// The same, once that has taken longer than [`SLOW_START`].
+const READING_SLOWLY: &str = "还没读到数据，磁盘可能正忙，请再等等…";
+const SLOW_START: Duration = Duration::from_secs(5);
+
 /// Read this much of the table at a time.
 const CHUNK: usize = 4 << 20;
 
@@ -355,6 +361,7 @@ impl Gathered {
 /// rights.
 pub fn scan(root: &Path, ctx: &ScanCtx) -> Result<ScanData, String> {
     let started = Instant::now();
+    *ctx.current.lock().unwrap() = READING.into();
     let drive = display(root);
     let letter = drive.get(..2).ok_or("磁盘路径不对")?;
     let mut vol = std::fs::File::open(format!(r"\\.\{letter}")).map_err(|e| {
@@ -758,7 +765,10 @@ struct HelperProgress {
 /// `diskmate.exe --mft-scan C: <out>`, elevated: scans and writes the result to `out`, progress
 /// beside it; stops when a cancel file appears beside it.
 pub fn helper(letter: &str, out: &Path) -> i32 {
-    crate::util::background_thread();
+    // Not background mode, as the normal scan's threads are: this is one thread reading one table
+    // in order, over in about a minute. At the lowest disk priority, with another program reading
+    // hard, it waited over a minute for its first piece and took four minutes instead of one.
+    crate::util::yielding_thread();
     let files = Files::at(out);
     let ctx = std::sync::Arc::new(ScanCtx::default());
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -852,6 +862,10 @@ pub fn run(root: &Path, ctx: &ScanCtx, work: &Path) -> Result<ScanData, String> 
             format!("没能启动快速扫描（{code}）")
         });
     }
+    // The user said yes: from here on, `current` is never empty, which is how the page tells
+    // "waiting for you" from "waiting for the disk".
+    *ctx.current.lock().unwrap() = READING.into();
+    let allowed = Instant::now();
     let process = info.hProcess;
     let mut cancel_sent = false;
     let mut live_seen = None;
@@ -873,8 +887,13 @@ pub fn run(root: &Path, ctx: &ScanCtx, work: &Path) -> Result<ScanData, String> 
             if let Ok(p) = serde_json::from_slice::<HelperProgress>(&s) {
                 ctx.files.store(p.files, Ordering::Relaxed);
                 ctx.bytes.store(p.bytes, Ordering::Relaxed);
-                *ctx.current.lock().unwrap() = p.current;
+                if p.files > 0 {
+                    *ctx.current.lock().unwrap() = p.current;
+                }
             }
+        }
+        if ctx.files.load(Ordering::Relaxed) == 0 && allowed.elapsed() >= SLOW_START {
+            *ctx.current.lock().unwrap() = READING_SLOWLY.into();
         }
         if ctx.cancel.load(Ordering::Relaxed) && !cancel_sent {
             let _ = std::fs::write(&files.cancel, b"");
