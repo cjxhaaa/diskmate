@@ -116,6 +116,8 @@ export interface CleanItem {
   files: number;
   selected: boolean;
   guideOnly: boolean;
+  /** Each place in `details` is ticked on its own, instead of the item as a whole. */
+  pickable: boolean;
   needsAdmin: boolean;
   note: string | null;
   details: Detail[];
@@ -415,7 +417,8 @@ export const api = {
   largeFiles: (root: string) => call<LargeFile[]>("large_files", { root }),
   scanSummaries: () => call<ScanSummary[]>("scan_summaries"),
   analyzeCleanup: () => call<CleanItem[]>("analyze_cleanup"),
-  runCleanup: (ids: string[]) => call<CleanResult[]>("run_cleanup", { ids }),
+  /** `picks`: the paths ticked in each pickable item, by id. */
+  runCleanup: (ids: string[], picks: Record<string, string[]>) => call<CleanResult[]>("run_cleanup", { ids, picks }),
   deleteFiles: (paths: string[], permanent: boolean) => call<Outcome>("delete_files", { paths, permanent }),
   /** Moves hand-picked files to the same path on `driveRoot` ("D:\\"). */
   moveFiles: (paths: string[], driveRoot: string) => call<MoveOutcome>("move_files", { paths, driveRoot }),

@@ -401,13 +401,14 @@ const items = [
   { id: "ide-old-versions", group: "dev", title: "旧版本 IDE 缓存", desc: "已升级的 JetBrains IDE / Android Studio 旧版本留下的缓存和日志。设置保存在另一个目录，不受影响。", risk: "caution", size: 1.2 * GB, files: 4000, selected: false, details: [] },
   { id: "stale-build-output", group: "dev", title: "久未改动项目的构建产物", desc: "超过 30 天没改动的项目里的 node_modules、target、build 等目录。源代码不动；需要时重新 install / build 即可恢复。", risk: "caution", size: 9.6 * GB, files: 240000, selected: false, details: [["game-engine › node_modules", "C:\\Users\\alex\\game-engine\\node_modules", 0.4 * GB], ["game-engine › src-tauri\\target", "C:\\Users\\alex\\game-engine\\src-tauri\\target", 5.6 * GB], ["xiuxian › node_modules", "C:\\Users\\alex\\xiuxian\\node_modules", 0.6 * GB]] },
   { id: "chrome-cache", group: "app", title: "Chrome 缓存", desc: "网页图片、脚本等缓存。不会删除书签、密码、历史记录和登录状态，网页第一次打开会稍慢。", risk: "safe", size: 2.2 * GB, files: 30000, selected: true, note: "浏览器开着时部分缓存被占用会跳过，关闭浏览器后清理更彻底。", details: [] },
-  { id: "git-worktrees", group: "review", title: "闲置的 Git worktree", desc: "没有未提交改动、3 天没动过的 worktree（比如 Claude Code 为每个会话建的）。用 git worktree remove 删除，分支和提交都保留，需要时可以重新检出。", risk: "review", size: 6.4 * GB, files: 120000, selected: false, details: [["highlight-upload-api-da1d0d · claude/highlight-upload-api-da1d0d", "C:\\Users\\alex\\chorus\\.claude\\worktrees\\highlight-upload-api-da1d0d", 0.7 * GB]] },
+  { id: "git-worktrees", group: "review", title: "闲置的 Git worktree", desc: "没有未提交改动、3 天没动过的 worktree（比如 Claude Code 为每个会话建的）。用 git worktree remove 删除，分支和提交都保留，需要时可以重新检出。", risk: "review", size: 6.4 * GB, files: 120000, selected: false, pickable: true, details: ([["highlight-upload-api-da1d0d", 2.9], ["editor-crash-fix-71be02", 1.8], ["settings-redesign-4c9a1f", 1.0], ["login-flow-e3377b", 0.7], ["docs-typos-90ad5c", 0]] as [string, number][]).map(([n, gb]) => [`${n} · claude/${n}`, `C:\\Users\\alex\\chorus\\.claude\\worktrees\\${n}`, gb * GB]) },
   { id: "hibernation", group: "review", title: "关闭休眠（删除 hiberfil.sys）", desc: "休眠文件大小和内存差不多。关闭后电脑不能「休眠」，开机的「快速启动」也会失效，睡眠不受影响。会弹出管理员授权。", risk: "review", size: 12.7 * GB, files: 1, selected: false, needsAdmin: true, details: [] },
   { id: "wechat", group: "guide", title: "微信", desc: "聊天里收发的图片、视频和文件。直接删文件夹会让聊天记录里的文件打不开，请在 微信 › 设置 › 存储空间 里按聊天清理。", risk: "review", size: 14.6 * GB, files: 0, selected: false, guideOnly: true, details: [["WeChat Files", "C:\\Users\\alex\\Documents\\WeChat Files", 11 * GB], ["微信数据", "C:\\Users\\alex\\AppData\\Roaming\\Tencent\\xwechat", 2.4 * GB]] },
   { id: "qqmusic", group: "guide", title: "QQ 音乐", desc: "下载的歌曲和播放缓存。请在 QQ 音乐 › 设置 › 下载与缓存 里清理缓存，或删除不听的下载歌曲。", risk: "review", size: 11 * GB, files: 0, selected: false, guideOnly: true, details: [["QQMusic", "C:\\Users\\alex\\AppData\\Roaming\\Tencent\\QQMusic", 11 * GB]] },
   { id: "pagefile", group: "guide", title: "虚拟内存 pagefile.sys", desc: "Windows 按内存大小自动分配。内存充足时可以在 系统 › 高级系统设置 › 性能 › 虚拟内存 里改成较小的固定大小；不建议关闭。", risk: "review", size: 30.2 * GB, files: 1, selected: false, guideOnly: true, details: [] },
 ].map((i) => ({
   guideOnly: false,
+  pickable: false,
   needsAdmin: false,
   note: null,
   ...i,
@@ -511,6 +512,13 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
     case "start_scan": {
       void (async () => {
         const steps = 40;
+        if (args?.fast) {
+          // The permission prompt, then a busy disk before the first piece of the table.
+          for (const current of ["", "正在读取主文件表…", "还没读到数据，磁盘可能正忙，请再等等…"]) {
+            emit("scan-progress", { files: 0, dirs: 0, bytes: 0, current });
+            await sleep(2500);
+          }
+        }
         for (let i = 1; i <= steps; i++) {
           mockScanFrac = i / steps;
           await sleep(150);
@@ -588,12 +596,14 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
     }
     case "run_cleanup": {
       const ids = (args?.ids as string[]) ?? [];
+      const picks = (args?.picks as Record<string, string[]>) ?? {};
       const out = [];
       for (let i = 0; i < ids.length; i++) {
         emit("clean-progress", { id: ids[i], done: i, total: ids.length });
         await sleep(500);
         const item = items.find((x) => x.id === ids[i])!;
-        const freed = Math.round(item.size * 0.96);
+        const size = item.pickable ? item.details.filter((d) => picks[item.id]?.includes(d.path)).reduce((s, d) => s + d.size, 0) : item.size;
+        const freed = Math.round(size * 0.96);
         free += freed;
         out.push({ id: item.id, title: item.title, outcome: { freed, removedFiles: item.files, skippedFiles: 12, error: null } });
       }

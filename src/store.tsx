@@ -67,7 +67,7 @@ interface Store {
   scanCount: number;
   analysis: AnalysisState;
   analyze: () => void;
-  cleanup: (ids: string[]) => Promise<CleanResult[]>;
+  cleanup: (ids: string[], picks: Record<string, string[]>) => Promise<CleanResult[]>;
   refreshDrives: () => Promise<DriveInfo[]>;
   toasts: Toast[];
   toast: (text: string) => void;
@@ -174,8 +174,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const cleanup = useCallback(
-    async (ids: string[]) => {
-      const results = await api.runCleanup(ids);
+    async (ids: string[], picks: Record<string, string[]>) => {
+      const results = await api.runCleanup(ids, picks);
       await refreshDrives();
       return results;
     },

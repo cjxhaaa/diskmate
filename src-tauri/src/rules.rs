@@ -1,7 +1,9 @@
 //! What can be cleaned, how much it frees, and why it is (or is not) safe.
 //!
-//! The frontend never sends paths to delete. It gets a list of items from [`analyze`], shows them,
-//! and sends back the ids the user picked; the paths behind each id stay here.
+//! The frontend never decides what path is deleted. It gets a list of items from [`analyze`], shows
+//! them, and sends back the ids the user picked; the paths behind each id stay here. For a
+//! `pickable` item it also says which of its places were ticked, and those only choose among the
+//! targets found here (see [`Planned::chosen`]).
 
 use crate::util::{
     self, days_ago, display, home, local_appdata, measure, newest_mtime, program_data,
@@ -68,6 +70,8 @@ pub struct CleanItem {
     pub selected: bool,
     /// Only explained, never cleaned here: the owning app has to do it (WeChat, QQ Music, ...).
     pub guide_only: bool,
+    /// Each place in `details` is ticked on its own, instead of the item as a whole.
+    pub pickable: bool,
     pub needs_admin: bool,
     pub note: Option<String>,
     pub details: Vec<Detail>,
@@ -78,6 +82,25 @@ pub struct Planned {
     pub targets: Vec<Target>,
 }
 
+impl Planned {
+    /// What to clean of this item, given the places ticked in it. Places that are not its own are
+    /// ignored, and a pickable item with nothing ticked cleans nothing.
+    pub fn chosen(&self, picked: Option<&Vec<String>>) -> Vec<Target> {
+        if self.item.guide_only {
+            return Vec::new();
+        }
+        if !self.item.pickable {
+            return self.targets.clone();
+        }
+        let picked = picked.map(Vec::as_slice).unwrap_or_default();
+        self.targets
+            .iter()
+            .filter(|t| picked.contains(&path_of(t)))
+            .cloned()
+            .collect()
+    }
+}
+
 struct Spec {
     id: &'static str,
     group: &'static str,
@@ -86,6 +109,7 @@ struct Spec {
     risk: Risk,
     selected: bool,
     guide_only: bool,
+    pickable: bool,
     needs_admin: bool,
     note: Option<&'static str>,
     targets: Vec<(String, Target)>,
@@ -107,6 +131,7 @@ impl Spec {
             risk,
             selected: risk == Risk::Safe,
             guide_only: false,
+            pickable: false,
             needs_admin: false,
             note: None,
             targets: Vec::new(),
@@ -135,6 +160,11 @@ impl Spec {
 
     fn unselected(mut self) -> Self {
         self.selected = false;
+        self
+    }
+
+    fn pickable(mut self) -> Self {
+        self.pickable = true;
         self
     }
 
@@ -623,9 +653,76 @@ pub fn worktree_is_clean(path: &Path) -> bool {
     })
 }
 
+/// Whether every commit checked out in a worktree is also on a branch, a tag or a remote. Commits
+/// made on a detached HEAD may be nowhere else, and go with the worktree.
+pub fn commits_are_kept(path: &Path) -> bool {
+    git(&[
+        "-C",
+        &path.to_string_lossy(),
+        "rev-list",
+        "-n",
+        "1",
+        "HEAD",
+        "--not",
+        "--branches",
+        "--tags",
+        "--remotes",
+    ])
+    .is_some_and(|only_here| only_here.trim().is_empty())
+}
+
+struct Linked {
+    path: PathBuf,
+    /// `None` on a detached HEAD.
+    branch: Option<String>,
+}
+
+/// The worktrees of `repo` that may be removed: never the repository itself, nor locked ones.
+///
+/// Git may spell the repository's own path differently from `repo` (one moved to another drive
+/// is reached through a link, and git answers with where it really is), so comparing paths is not
+/// enough to tell it apart: git lists it first, and its `.git` is a folder, not a file.
+fn linked_worktrees(repo: &Path) -> Vec<Linked> {
+    let list = git(&[
+        "-C",
+        &repo.to_string_lossy(),
+        "worktree",
+        "list",
+        "--porcelain",
+    ])
+    .unwrap_or_default();
+    list.replace("\r\n", "\n")
+        .split("\n\n")
+        .skip(1)
+        .filter_map(|entry| {
+            let path = entry.lines().find_map(|l| l.strip_prefix("worktree "))?;
+            let path = PathBuf::from(path.replace('/', "\\"));
+            let locked = entry
+                .lines()
+                .any(|l| l == "locked" || l.starts_with("locked "));
+            let branch = entry
+                .lines()
+                .find_map(|l| l.strip_prefix("branch "))
+                .map(|b| b.trim_start_matches("refs/heads/").to_string());
+            (!locked && worktree_git_dir(&path).is_some()).then_some(Linked { path, branch })
+        })
+        .collect()
+}
+
+/// What [`worktree_spec`] would offer of `repo`'s worktrees, were they all idle and clean.
+#[cfg(test)]
+pub fn removable_worktrees(repo: &Path) -> Vec<PathBuf> {
+    linked_worktrees(repo)
+        .into_iter()
+        .filter(|wt| wt.branch.is_some() || commits_are_kept(&wt.path))
+        .map(|wt| wt.path)
+        .collect()
+}
+
 /// A worktree's own folder inside the main repository's `.git` (from the `gitdir:` line of its
-/// `.git` file): its index, HEAD and reflog change whenever git is used in it.
-fn worktree_git_dir(path: &Path) -> Option<PathBuf> {
+/// `.git` file): its index, HEAD and reflog change whenever git is used in it. `None` for a main
+/// repository, whose `.git` is a folder.
+pub fn worktree_git_dir(path: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(path.join(".git")).ok()?;
     let dir = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
     let dir = PathBuf::from(dir.replace('/', "\\"));
@@ -746,7 +843,8 @@ fn worktree_spec(home: &Path) -> Spec {
         "没有未提交改动、3 天没动过的 worktree（比如 Claude Code 为每个会话建的）。用 git worktree remove 删除，分支和提交都保留，需要时可以重新检出。",
         Risk::Review,
     )
-    .unselected();
+    .unselected()
+    .pickable();
     let cutoff = days_ago(3);
     let repos: Vec<PathBuf> = subdirs(home)
         .into_iter()
@@ -755,52 +853,27 @@ fn worktree_spec(home: &Path) -> Spec {
     let found: Vec<(String, Target)> = repos
         .par_iter()
         .flat_map(|repo| {
-            let Some(list) = git(&[
-                "-C",
-                &repo.to_string_lossy(),
-                "worktree",
-                "list",
-                "--porcelain",
-            ]) else {
-                return Vec::new();
-            };
-            let mut items = Vec::new();
-            let mut current: Option<PathBuf> = None;
-            let mut branch = String::new();
-            for line in list.lines().chain(std::iter::once("")) {
-                if let Some(p) = line.strip_prefix("worktree ") {
-                    current = Some(PathBuf::from(p.replace('/', "\\")));
-                    branch = "（游离）".into();
-                } else if let Some(b) = line.strip_prefix("branch ") {
-                    branch = b.trim_start_matches("refs/heads/").to_string();
-                } else if line.is_empty() {
-                    if let Some(wt) = current.take() {
-                        let is_main = wt.eq(repo)
-                            || wt
-                                .to_string_lossy()
-                                .eq_ignore_ascii_case(&repo.to_string_lossy());
-                        // Recently used ones are out without asking git at all; the rest are
-                        // asked once, and again only after something changes.
-                        let idle = wt
-                            .is_dir()
-                            .then(|| worktree_last_activity(&wt))
-                            .flatten()
-                            .filter(|t| *t < cutoff);
-                        if !is_main
-                            && idle.is_some_and(|t| idle_worktree_clean(&wt, util::unix_secs(t)))
-                        {
-                            items.push((
-                                format!("{} · {}", name_of(&wt), branch),
-                                Target::Worktree {
-                                    repo: repo.clone(),
-                                    path: wt,
-                                },
-                            ));
-                        }
-                    }
-                }
-            }
-            items
+            linked_worktrees(repo)
+                .into_iter()
+                .filter(|wt| {
+                    // Recently used ones are out without asking git at all; the rest are asked
+                    // once, and again only after something changes.
+                    worktree_last_activity(&wt.path)
+                        .filter(|t| *t < cutoff)
+                        .is_some_and(|t| idle_worktree_clean(&wt.path, util::unix_secs(t)))
+                        && (wt.branch.is_some() || commits_are_kept(&wt.path))
+                })
+                .map(|wt| {
+                    let branch = wt.branch.as_deref().unwrap_or("（游离）");
+                    (
+                        format!("{} · {}", name_of(&wt.path), branch),
+                        Target::Worktree {
+                            repo: repo.clone(),
+                            path: wt.path,
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
         })
         .collect();
     spec.targets = found;
@@ -923,7 +996,8 @@ pub fn analyze(on_progress: impl Fn(usize, usize, &str) + Sync) -> Vec<Planned> 
             let mut details: Vec<Detail> = measured
                 .into_iter()
                 .map(|(d, _)| d)
-                .filter(|d| d.size > 0)
+                // Where each place is ticked on its own, all of them are shown.
+                .filter(|d| d.size > 0 || spec.pickable)
                 .collect();
             details.sort_by(|a, b| b.size.cmp(&a.size));
             let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -939,6 +1013,7 @@ pub fn analyze(on_progress: impl Fn(usize, usize, &str) + Sync) -> Vec<Planned> 
                     files: size.files,
                     selected: spec.selected,
                     guide_only: spec.guide_only,
+                    pickable: spec.pickable,
                     needs_admin: spec.needs_admin,
                     note: spec.note.map(str::to_string),
                     details,
@@ -977,6 +1052,49 @@ mod tests {
             }
         }
         println!("analysis took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn only_the_ticked_worktrees_are_cleaned() {
+        let mut spec = Spec::new("git-worktrees", "review", "t", "", Risk::Review).pickable();
+        for name in ["a", "b", "c"] {
+            spec.targets.push((
+                name.into(),
+                Target::Worktree {
+                    repo: r"C:\r".into(),
+                    path: format!(r"C:\r\{name}").into(),
+                },
+            ));
+        }
+        let mut p = Planned {
+            item: CleanItem {
+                id: spec.id.into(),
+                group: spec.group,
+                title: spec.title,
+                desc: String::new(),
+                risk: spec.risk,
+                size: 0,
+                files: 0,
+                selected: false,
+                guide_only: false,
+                pickable: true,
+                needs_admin: false,
+                note: None,
+                details: Vec::new(),
+            },
+            targets: spec.targets.into_iter().map(|(_, t)| t).collect(),
+        };
+        let paths = |t: Vec<Target>| t.iter().map(path_of).collect::<Vec<_>>();
+        let picked = vec![r"C:\r\b".to_string(), r"C:\Windows".to_string()];
+        assert_eq!(paths(p.chosen(Some(&picked))), [r"C:\r\b"]);
+        // Nothing ticked, or nothing said: nothing goes.
+        assert!(p.chosen(Some(&Vec::new())).is_empty());
+        assert!(p.chosen(None).is_empty());
+        // Other items go as a whole; guides never.
+        p.item.pickable = false;
+        assert_eq!(p.chosen(None).len(), 3);
+        p.item.guide_only = true;
+        assert!(p.chosen(Some(&picked)).is_empty());
     }
 
     #[test]
