@@ -1,13 +1,13 @@
 {
-    "version": "0.2.0",
+    "version": "0.2.1",
     "description": "Windows disk analyzer and cleaner: see where your C: drive went and free it up safely",
     "homepage": "https://github.com/cjxhaaa/diskmate",
     "license": "MIT",
     "notes": "Settings, caches and scan history live in %LOCALAPPDATA%\\com.cjxhaaa.diskmate.",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/cjxhaaa/diskmate/releases/download/v0.2.0/DiskMate_0.2.0_x64_portable.zip",
-            "hash": "6107494e4f1f8da71ceaa5428e7199b8fa3005aa216f46df066086dcf8a31c83"
+            "url": "https://github.com/cjxhaaa/diskmate/releases/download/v0.2.1/DiskMate_0.2.1_x64_portable.zip",
+            "hash": "969d34515f516d170e08ca7862080703b0e4393b30b6016f64249f18a68a6b62"
         }
     },
     "bin": "DiskMate.exe",
